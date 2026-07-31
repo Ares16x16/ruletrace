@@ -1,0 +1,54 @@
+{
+  "name": "ruletrace",
+  "version": "0.1.0",
+  "description": "Map the repository rules and MCP configuration visible to coding agents.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ares16x16/ruletrace.git"
+  },
+  "homepage": "https://github.com/Ares16x16/ruletrace#readme",
+  "bugs": {
+    "url": "https://github.com/Ares16x16/ruletrace/issues"
+  },
+  "type": "module",
+  "bin": {
+    "ruletrace": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test",
+    "test:package": "node scripts/package-smoke.mjs",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "codex",
+    "claude-code",
+    "cursor",
+    "mcp",
+    "developer-tools"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "smol-toml": "^1.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.2",
+    "typescript": "^7.0.2"
+  }
+}
