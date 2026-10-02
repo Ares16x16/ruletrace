@@ -14,6 +14,10 @@ Generic shared programs such as Git Bash, Git, Node.js, and Chrome are not added
 
 ## Command line
 
+On-demand checks use `-Mode Auto -Json`; no schedule or background watcher is installed. This scans all Codex bundle/runtime executables, cached primary runtimes, installed VS Code Codex extensions, and stable plugin `latest` aliases. It adds missing paths and enables Include mode only when Proton's client is closed. While Proton is running it reports `Pending: true` and leaves settings and the VPN connection untouched. It never closes or restarts Proton. Run the command again after closing Proton yourself when safe, then start Proton yourself after the update has been applied. The `.cmd` launcher still opens the existing GUI; its restart option remains separate from Auto mode.
+
+Run `powershell.exe -NoProfile -File .\Verify-AutoRefresh.ps1` to verify the no-interruption rule without accessing Proton settings.
+
 Run these commands from an elevated PowerShell window (the `.cmd` launcher handles elevation for the GUI):
 
 ```powershell

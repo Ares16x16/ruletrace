@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Gui', 'Scan', 'Apply', 'SelfTest')]
+    [ValidateSet('Gui', 'Scan', 'Apply', 'Auto', 'SelfTest')]
     [string]$Mode = 'Gui',
 
     [switch]$Json,
@@ -66,6 +66,16 @@ function Get-CodexExecutables {
     $localOmpRoot = Join-Path $env:LOCALAPPDATA 'omp'
     $windowsAppsRoot = Join-Path $env:ProgramFiles 'WindowsApps'
     $codexHome = Join-Path $env:USERPROFILE '.codex'
+    $primaryRuntimeRoot = Join-Path $env:USERPROFILE '.cache\codex-runtimes'
+    Add-UniquePath -List $rootCandidates -Path $primaryRuntimeRoot
+    foreach ($extensionRoot in @('.vscode\extensions', '.vscode-insiders\extensions')) {
+        Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE $extensionRoot) -Directory -Filter 'openai.chatgpt-*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Add-UniquePath -List $rootCandidates -Path $_.FullName }
+    }
+    # Recursive enumeration skips junctions; include stable plugin aliases explicitly.
+    Get-ChildItem -LiteralPath (Join-Path $codexHome 'plugins\cache') -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue } |
+        ForEach-Object { Add-UniquePath -List $rootCandidates -Path (Join-Path $_.FullName 'latest') }
     $routerRoots = @(
         (Join-Path $env:LOCALAPPDATA 'codex-router'),
         (Join-Path $env:USERPROFILE '.codex\codex-router')
@@ -221,15 +231,7 @@ function Get-CodexExecutables {
     $runtimeRoot = Join-Path $localCodexRoot 'runtimes'
     if (Test-Path -LiteralPath $runtimeRoot -PathType Container) {
         try {
-            $runtimeExecutableNames = @(
-                'node.exe',
-                'node_repl.exe',
-                'codex-computer-use.exe',
-                'codex-computer-use-swift.exe'
-            )
-            Get-ChildItem -LiteralPath $runtimeRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
-                Where-Object { $runtimeExecutableNames -contains $_.Name } |
-                ForEach-Object { Add-UniquePath -List $paths -Path $_.FullName }
+            Add-UniquePath -List $rootCandidates -Path $runtimeRoot
             Add-UniquePath -List $sources -Path 'per-user Codex runtimes'
         }
         catch {
@@ -441,6 +443,8 @@ function Test-CodexPath {
     param([Parameter(Mandatory)][string]$Path)
 
     return $Path -match '(?i)\\OpenAI\.Codex_[^\\]+\\app(\\|$)' -or
+        $Path -match '(?i)\\\.cache\\codex-runtimes\\' -or
+        $Path -match '(?i)\\\.vscode(?:-insiders)?\\extensions\\openai\.chatgpt-[^\\]+\\' -or
         $Path -match '(?i)\\AppData\\Local\\OpenAI\\Codex\\' -or
         $Path -match '(?i)\\codex-router\\' -or
         $Path -match '(?i)\\nvm4w\\nodejs\\node\.exe$' -or
@@ -812,6 +816,22 @@ function Invoke-Refresh {
     }
 }
 
+function Invoke-AutoRefresh {
+    $preview = Invoke-Refresh -PreviewOnly -PreserveStale
+    $pending = $preview.Added -gt 0 -or $preview.Activated -gt 0 -or
+        -not $preview.IncludeMode -or -not $preview.SplitTunnelingEnabled
+    if ($pending -and -not (Test-ProtonVpnRunning)) {
+        $result = Invoke-Refresh -Enable -IncludeMode -PreserveStale
+        $result | Add-Member -NotePropertyName Pending -NotePropertyValue $false
+        return $result
+    }
+    $preview | Add-Member -NotePropertyName Pending -NotePropertyValue $pending
+    if ($pending) {
+        $preview.Message = 'Update pending: Proton VPN is running. No settings changed; close Proton yourself when safe, then run this command again to apply.'
+    }
+    return $preview
+}
+
 function Show-ErrorMessage {
     param([Parameter(Mandatory)][string]$Message)
 
@@ -1156,6 +1176,10 @@ try {
         }
         'Apply' {
             $result = Invoke-Refresh -PreviewOnly:$DryRun -Restart:$RestartProton -Enable:$EnableSplitTunnel -IncludeMode:$SetIncludeMode -IncludeChatGptClassic:$IncludeChatGptClassic -PreserveStale:$KeepStale -ExplicitSettingsPath $SettingsPath
+            if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
+        }
+        'Auto' {
+            $result = Invoke-AutoRefresh
             if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
         }
         'SelfTest' {
