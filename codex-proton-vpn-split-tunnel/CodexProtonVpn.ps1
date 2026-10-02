@@ -1,0 +1,1173 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Gui', 'Scan', 'Apply', 'SelfTest')]
+    [string]$Mode = 'Gui',
+
+    [switch]$Json,
+    [switch]$DryRun,
+    [switch]$RestartProton,
+    [switch]$EnableSplitTunnel,
+    [switch]$SetIncludeMode,
+    [switch]$IncludeChatGptClassic,
+    [switch]$KeepStale,
+    [string]$SettingsPath,
+    [string]$TestRoot
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:AppName = 'CodexProtonVpn'
+$script:SettingsCandidates = @(
+    'SplitTunnelingInverseAppsList',
+    'SplitTunnelingIncludedAppsList',
+    'SplitTunnelingIncludedApplications'
+)
+
+function Normalize-PathString {
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        return [System.IO.Path]::GetFullPath($Path).TrimEnd('\').ToLowerInvariant()
+    }
+    catch {
+        return $Path.TrimEnd('\').ToLowerInvariant()
+    }
+}
+
+function Add-UniquePath {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$List,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+
+    $normalized = Normalize-PathString -Path $Path
+    foreach ($existing in $List) {
+        if ((Normalize-PathString -Path $existing) -eq $normalized) {
+            return
+        }
+    }
+
+    [void]$List.Add($Path)
+}
+
+function Get-CodexExecutables {
+    param([switch]$IncludeChatGptClassic)
+
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $sources = [System.Collections.Generic.List[string]]::new()
+    $rootCandidates = [System.Collections.Generic.List[string]]::new()
+
+    $localCodexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex'
+    $localOmpRoot = Join-Path $env:LOCALAPPDATA 'omp'
+    $windowsAppsRoot = Join-Path $env:ProgramFiles 'WindowsApps'
+    $codexHome = Join-Path $env:USERPROFILE '.codex'
+    $routerRoots = @(
+        (Join-Path $env:LOCALAPPDATA 'codex-router'),
+        (Join-Path $env:USERPROFILE '.codex\codex-router')
+    )
+    $ompExecutableCandidates = [System.Collections.Generic.List[string]]::new()
+    Add-UniquePath -List $ompExecutableCandidates -Path (Join-Path $localOmpRoot 'omp.exe')
+    Add-UniquePath -List $ompExecutableCandidates -Path (Join-Path $env:USERPROFILE '.bun\bin\omp.exe')
+    Add-UniquePath -List $ompExecutableCandidates -Path (Join-Path $env:APPDATA 'npm\omp.exe')
+    if ($env:PI_INSTALL_DIR) {
+        Add-UniquePath -List $ompExecutableCandidates -Path (Join-Path $env:PI_INSTALL_DIR 'omp.exe')
+    }
+    try {
+        Get-Command omp -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -and [System.IO.Path]::GetExtension([string]$_.Source) -ieq '.exe' } |
+            ForEach-Object { Add-UniquePath -List $ompExecutableCandidates -Path ([string]$_.Source) }
+    }
+    catch {
+        Write-Verbose "OMP command discovery skipped: $($_.Exception.Message)"
+    }
+
+    $localOpencodeDesktopRoot = Join-Path $env:LOCALAPPDATA 'Programs\@opencode-aidesktop'
+    $opencodeExecutableCandidates = [System.Collections.Generic.List[string]]::new()
+    Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $localOpencodeDesktopRoot 'OpenCode.exe')
+    Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $localOpencodeDesktopRoot 'resources\elevate.exe')
+    Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:APPDATA 'npm\opencode.exe')
+    Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:USERPROFILE '.bun\bin\opencode.exe')
+    Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:USERPROFILE '.opencode\bin\opencode.exe')
+    if ($env:NVM_SYMLINK) {
+        Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:NVM_SYMLINK 'node_modules\opencode-ai\bin\opencode.exe')
+        Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:NVM_SYMLINK 'node_modules\opencode-ai\node_modules\opencode-windows-x64\bin\opencode.exe')
+        Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:NVM_SYMLINK 'node_modules\opencode-ai\node_modules\opencode-windows-x64-baseline\bin\opencode.exe')
+        Add-UniquePath -List $opencodeExecutableCandidates -Path (Join-Path $env:NVM_SYMLINK 'opencode.exe')
+    }
+    try {
+        Get-Command opencode, OpenCode -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -and [System.IO.Path]::GetExtension([string]$_.Source) -ieq '.exe' } |
+            ForEach-Object { Add-UniquePath -List $opencodeExecutableCandidates -Path ([string]$_.Source) }
+    }
+    catch {
+        Write-Verbose "OpenCode command discovery skipped: $($_.Exception.Message)"
+    }
+
+    $processNames = @('codex', 'Codex', 'node', 'Node', 'omp', 'opencode', 'OpenCode')
+    if ($IncludeChatGptClassic) {
+        $processNames += 'ChatGPT'
+    }
+
+    # The current process path is the most reliable fallback when WindowsApps
+    # directory enumeration is restricted by Windows ACLs.
+    try {
+        Get-Process -Name $processNames -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                if ($_.Path -and (Test-Path -LiteralPath $_.Path -PathType Leaf)) {
+                    Add-UniquePath -List $paths -Path $_.Path
+                    Add-UniquePath -List $sources -Path 'running process'
+                    $appRoot = Split-Path -Parent $_.Path
+                    if ((Split-Path -Leaf $appRoot) -eq 'resources') {
+                        $appRoot = Split-Path -Parent $appRoot
+                    }
+                    Add-UniquePath -List $rootCandidates -Path $appRoot
+                }
+            }
+    }
+    catch {
+        Write-Verbose "Process discovery skipped: $($_.Exception.Message)"
+    }
+
+    # The Codex Windows app is named ChatGPT.exe, and codex-router runs its
+    # network workers as Node, Python, and Electron processes. Match their
+    # executable paths/command lines so those processes are included without
+    # accidentally including the unrelated ChatGPT Classic app.
+    # OpenCode desktop (OpenCode.exe) and the opencode CLI are matched
+    # explicitly via Test-OpencodePath.
+    try {
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.ExecutablePath -and (
+                    ([string]$_.ExecutablePath -match '(?i)\\OpenAI\.Codex_[^\\]+\\app\\') -or
+                    ([string]$_.ExecutablePath -match '(?i)\\AppData\\Local\\OpenAI\\Codex\\') -or
+                    ([string]$_.ExecutablePath -match '(?i)\\\.codex\\') -or
+                    ([string]$_.ExecutablePath -match '(?i)\\codex-router\\') -or
+                    ([string]$_.CommandLine -match '(?i)codex-router') -or
+                    (Test-OmpPath -Path ([string]$_.ExecutablePath)) -or
+                    (Test-OpencodePath -Path ([string]$_.ExecutablePath)) -or
+                    ([string]$_.CommandLine -match '(?i)@oh-my-pi[\\/]pi-coding-agent')
+                )
+            } |
+            ForEach-Object {
+                if (Test-Path -LiteralPath $_.ExecutablePath -PathType Leaf) {
+                    Add-UniquePath -List $paths -Path $_.ExecutablePath
+                    Add-UniquePath -List $sources -Path 'managed process command line'
+                }
+            }
+    }
+    catch {
+        Write-Verbose "Command-line process discovery skipped: $($_.Exception.Message)"
+    }
+
+    # Microsoft Store installs use a versioned OpenAI.Codex_* folder.
+    if (Test-Path -LiteralPath $windowsAppsRoot -PathType Container) {
+        try {
+            Get-ChildItem -LiteralPath $windowsAppsRoot -Directory -Filter 'OpenAI.Codex_*' -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { Add-UniquePath -List $rootCandidates -Path (Join-Path $_.FullName 'app') }
+        }
+        catch {
+            Write-Verbose "WindowsApps discovery skipped: $($_.Exception.Message)"
+        }
+    }
+
+    # ChatGPT Classic is installed from the Microsoft Store under a versioned
+    # OpenAI.ChatGPT-Desktop_* folder. Include its main app and helper
+    # executables only when the user explicitly selects the option.
+    if ($IncludeChatGptClassic -and (Test-Path -LiteralPath $windowsAppsRoot -PathType Container)) {
+        try {
+            $chatGptRoots = @(Get-ChildItem -LiteralPath $windowsAppsRoot -Directory -Filter 'OpenAI.ChatGPT-Desktop_*' -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { Join-Path $_.FullName 'app' })
+            foreach ($chatGptRoot in $chatGptRoots) {
+                Add-UniquePath -List $rootCandidates -Path $chatGptRoot
+            }
+            if ($chatGptRoots.Count -gt 0) {
+                Add-UniquePath -List $sources -Path 'Microsoft Store ChatGPT Classic'
+            }
+        }
+        catch {
+            Write-Verbose "ChatGPT Classic discovery skipped: $($_.Exception.Message)"
+        }
+    }
+
+    # A separate per-user CLI bundle is kept under a stable parent, but its
+    # hash-named child folders change with updates. Scan every bundle folder
+    # still present on disk: the active bundle is not always the newest by
+    # timestamp (Codex was seen running from an older-timestamped bundle
+    # while a newer folder held only rg.exe), and running-process discovery
+    # alone misses the active bundle when Codex is not running. Stale
+    # versions are still pruned because folders deleted from disk are no
+    # longer discovered and are removed from Proton VPN as stale.
+    $localBin = Join-Path $localCodexRoot 'bin'
+    if (Test-Path -LiteralPath $localBin -PathType Container) {
+        try {
+            $bundles = @(Get-ChildItem -LiteralPath $localBin -Directory -Force -ErrorAction SilentlyContinue)
+            foreach ($bundle in $bundles) {
+                Add-UniquePath -List $rootCandidates -Path $bundle.FullName
+            }
+            if ($bundles.Count -gt 0) {
+                Add-UniquePath -List $sources -Path 'per-user Codex bundle'
+            }
+        }
+        catch {
+            Write-Verbose "Per-user bundle discovery skipped: $($_.Exception.Message)"
+        }
+    }
+
+    $runtimeRoot = Join-Path $localCodexRoot 'runtimes'
+    if (Test-Path -LiteralPath $runtimeRoot -PathType Container) {
+        try {
+            $runtimeExecutableNames = @(
+                'node.exe',
+                'node_repl.exe',
+                'codex-computer-use.exe',
+                'codex-computer-use-swift.exe'
+            )
+            Get-ChildItem -LiteralPath $runtimeRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
+                Where-Object { $runtimeExecutableNames -contains $_.Name } |
+                ForEach-Object { Add-UniquePath -List $paths -Path $_.FullName }
+            Add-UniquePath -List $sources -Path 'per-user Codex runtimes'
+        }
+        catch {
+            Write-Verbose "Per-user runtime discovery skipped: $($_.Exception.Message)"
+        }
+    }
+
+    foreach ($routerRoot in $routerRoots) {
+        if (Test-Path -LiteralPath $routerRoot -PathType Container) {
+            $routerExecutableCandidates = @(
+                (Join-Path $routerRoot '.venv\Scripts\python.exe'),
+                (Join-Path $routerRoot '.venv\Scripts\litellm.exe'),
+                (Join-Path $routerRoot 'apps\electron\node_modules\electron\dist\electron.exe')
+            )
+            $routerFound = $false
+            foreach ($routerExecutable in $routerExecutableCandidates) {
+                if (Test-Path -LiteralPath $routerExecutable -PathType Leaf) {
+                    Add-UniquePath -List $paths -Path $routerExecutable
+                    $routerFound = $true
+                }
+            }
+
+            # A Python virtualenv can launch the base interpreter rather than
+            # its Scripts\python.exe. Include the exact interpreter recorded
+            # by pyvenv.cfg so the router remains covered after a restart.
+            $venvConfig = Join-Path $routerRoot '.venv\pyvenv.cfg'
+            if (Test-Path -LiteralPath $venvConfig -PathType Leaf) {
+                try {
+                    $executableLine = @(Get-Content -LiteralPath $venvConfig -ErrorAction Stop |
+                        Where-Object { $_ -match '^\s*executable\s*=\s*' } |
+                        Select-Object -First 1)
+                    if ($executableLine -and $executableLine[0] -match '^\s*executable\s*=\s*(.+)$') {
+                        $basePython = $Matches[1].Trim()
+                        if (Test-Path -LiteralPath $basePython -PathType Leaf) {
+                            Add-UniquePath -List $paths -Path $basePython
+                            $routerFound = $true
+                        }
+                    }
+                }
+                catch {
+                    Write-Verbose "Router virtualenv discovery skipped: $($_.Exception.Message)"
+                }
+            }
+
+            if ($routerFound) {
+                Add-UniquePath -List $sources -Path 'codex-router installation'
+            }
+        }
+    }
+
+    # The codex-router proxy is commonly launched with the system Node.js
+    # runtime. NVM for Windows uses an active-version symlink, so include that
+    # exact node.exe rather than trying to route unrelated installed versions.
+    if ($env:NVM_SYMLINK) {
+        Add-UniquePath -List $paths -Path (Join-Path $env:NVM_SYMLINK 'node.exe')
+        Add-UniquePath -List $rootCandidates -Path $env:NVM_SYMLINK
+        Add-UniquePath -List $sources -Path 'NVM active Node.js runtime'
+    }
+
+    $ompFound = $false
+    foreach ($ompExecutable in $ompExecutableCandidates) {
+        if (Test-Path -LiteralPath $ompExecutable -PathType Leaf) {
+            Add-UniquePath -List $paths -Path $ompExecutable
+            $ompFound = $true
+        }
+    }
+    if ($ompFound) {
+        Add-UniquePath -List $sources -Path 'Oh My Pi (OMP) installation'
+    }
+
+    $opencodeFound = $false
+    foreach ($opencodeExecutable in $opencodeExecutableCandidates) {
+        if (Test-Path -LiteralPath $opencodeExecutable -PathType Leaf) {
+            Add-UniquePath -List $paths -Path $opencodeExecutable
+            $opencodeFound = $true
+        }
+    }
+    # The OpenCode desktop app ships helpers (elevate, conpty) alongside
+    # OpenCode.exe. Recurse the install folder so those helpers are covered
+    # after updates, matching how the Codex Store app is handled.
+    if (Test-Path -LiteralPath $localOpencodeDesktopRoot -PathType Container) {
+        Add-UniquePath -List $rootCandidates -Path $localOpencodeDesktopRoot
+        $opencodeFound = $true
+    }
+    if ($opencodeFound) {
+        Add-UniquePath -List $sources -Path 'OpenCode installation'
+    }
+
+    # Codex keeps sandbox runners, plugin hosts, and other helper executables
+    # under the per-user .codex runtime directory.
+    if (Test-Path -LiteralPath $codexHome -PathType Container) {
+        Add-UniquePath -List $rootCandidates -Path $codexHome
+        Add-UniquePath -List $sources -Path 'per-user Codex runtime'
+    }
+
+    foreach ($root in $rootCandidates) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+            continue
+        }
+
+        try {
+            Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.exe' -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { Add-UniquePath -List $paths -Path $_.FullName }
+        }
+        catch {
+            # One inaccessible install must not hide another discoverable one.
+        }
+    }
+
+    $files = @($paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Sort-Object)
+    if ($files.Count -eq 0) {
+        $rootsForMessage = @($rootCandidates) -join '; '
+        $pathsForMessage = @($paths) -join '; '
+        throw "No managed application executables were found. Start Codex, OMP, or OpenCode once, or check that one is installed for this Windows user. Roots=$rootsForMessage Paths=$pathsForMessage"
+    }
+
+    [pscustomobject]@{
+        Paths   = $files
+        Sources = @($sources | Sort-Object -Unique)
+    }
+}
+
+function Find-ProtonSettingsFile {
+    param([string]$ExplicitPath)
+
+    if ($ExplicitPath) {
+        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+            throw "The supplied Proton VPN settings file does not exist: $ExplicitPath"
+        }
+        return (Resolve-Path -LiteralPath $ExplicitPath).Path
+    }
+
+    $storage = Join-Path $env:LOCALAPPDATA 'Proton\Proton VPN\Storage'
+    if (-not (Test-Path -LiteralPath $storage -PathType Container)) {
+        throw "Proton VPN storage was not found at $storage"
+    }
+
+    try {
+        $settings = Get-ChildItem -LiteralPath $storage -File -Filter 'UserSettings*.json' -Force -ErrorAction Stop |
+            Where-Object { $_.Name -notmatch '(?i)\.codex-backup-' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+    }
+    catch {
+        if ($_.Exception.Message -match '(?i)access is denied|unauthorized') {
+            throw "Proton VPN settings are protected at $storage. Run this script as Administrator; the .cmd launcher does this automatically."
+        }
+        throw "Could not enumerate Proton VPN settings in ${storage}: $($_.Exception.Message)"
+    }
+    if (-not $settings) {
+        throw "No Proton VPN UserSettings*.json file was found in $storage"
+    }
+
+    return $settings.FullName
+}
+
+function Read-ProtonSettings {
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $raw = [System.IO.File]::ReadAllText($Path)
+        $settings = $raw | ConvertFrom-Json
+    }
+    catch {
+        if ($_.Exception.Message -match '(?i)access is denied|unauthorized') {
+            throw 'Proton VPN settings are protected. Run this script as Administrator, then retry.'
+        }
+        throw "Could not read Proton VPN settings: $($_.Exception.Message)"
+    }
+
+    $listProperty = $null
+    foreach ($candidate in $script:SettingsCandidates) {
+        if ($settings.PSObject.Properties.Name -contains $candidate) {
+            $listProperty = $candidate
+            break
+        }
+    }
+    if (-not $listProperty) {
+        throw 'This Proton VPN build does not expose a recognized include-app list in UserSettings.json. Use Proton VPN''s own Add button, then try again.'
+    }
+
+    $rawList = $settings.$listProperty
+    if ($rawList -is [string]) {
+        try {
+            # PowerShell 5.1 captures a JSON array as one nested array unless
+            # it is flattened through a pipeline.
+            $apps = @($rawList | ConvertFrom-Json | ForEach-Object { $_ })
+        }
+        catch {
+            throw "The Proton VPN include-app list is not valid JSON: $($_.Exception.Message)"
+        }
+    }
+    elseif ($null -eq $rawList) {
+        $apps = @()
+    }
+    else {
+        $apps = @($rawList | ForEach-Object { $_ })
+    }
+
+    [pscustomobject]@{
+        Settings     = $settings
+        ListProperty = $listProperty
+        Apps         = $apps
+        Raw          = $raw
+    }
+}
+
+function Test-CodexPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    return $Path -match '(?i)\\OpenAI\.Codex_[^\\]+\\app(\\|$)' -or
+        $Path -match '(?i)\\AppData\\Local\\OpenAI\\Codex\\' -or
+        $Path -match '(?i)\\codex-router\\' -or
+        $Path -match '(?i)\\nvm4w\\nodejs\\node\.exe$' -or
+        $Path -match '(?i)\\\.codex\\'
+}
+
+function Test-ChatGptClassicPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    return $Path -match '(?i)\\OpenAI\.ChatGPT-Desktop_[^\\]+\\app(\\|$)'
+}
+
+function Test-OmpPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if ($Path -match '(?i)\\AppData\\Local\\omp\\omp\.exe$' -or
+        $Path -match '(?i)\\\.bun\\bin\\omp\.exe$' -or
+        $Path -match '(?i)\\AppData\\Roaming\\npm\\omp\.exe$') {
+        return $true
+    }
+
+    if ($env:PI_INSTALL_DIR) {
+        $configuredPath = Join-Path $env:PI_INSTALL_DIR 'omp.exe'
+        return (Normalize-PathString -Path $Path) -eq (Normalize-PathString -Path $configuredPath)
+    }
+
+    return $false
+}
+
+function Test-OpencodePath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if ($Path -match '(?i)\\node_modules\\opencode-ai\\.*opencode\.exe$' -or
+        $Path -match '(?i)\\@opencode-aidesktop\\.*\.exe$' -or
+        $Path -match '(?i)\\AppData\\(Local|Roaming)\\npm\\opencode\.exe$' -or
+        $Path -match '(?i)\\\.bun\\bin\\opencode\.exe$' -or
+        $Path -match '(?i)\\\.opencode\\.*opencode\.exe$' -or
+        $Path -match '(?i)\\nvm4w\\nodejs\\opencode\.exe$') {
+        return $true
+    }
+
+    return $false
+}
+
+function Test-ManagedAppPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $isCodex = Test-CodexPath -Path $Path
+    $isChatGptClassic = Test-ChatGptClassicPath -Path $Path
+    $isOmp = Test-OmpPath -Path $Path
+    $isOpencode = Test-OpencodePath -Path $Path
+    return $isCodex -or $isChatGptClassic -or $isOmp -or $isOpencode
+}
+
+function New-CodexAppEntry {
+    param([Parameter(Mandatory)][string]$Path)
+
+    [pscustomobject][ordered]@{
+        AppFilePath            = $Path
+        AlternateAppFilePaths  = @()
+        IsActive               = $true
+    }
+}
+
+function Merge-CodexApps {
+    param(
+        [Parameter(Mandatory)][object[]]$ExistingApps,
+        [Parameter(Mandatory)][string[]]$DesiredPaths,
+        [switch]$PreserveStale
+    )
+
+    $desiredByKey = @{}
+    foreach ($path in $DesiredPaths) {
+        $desiredByKey[(Normalize-PathString -Path $path)] = $path
+    }
+
+    $result = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    $removedStale = 0
+    $activated = 0
+
+    foreach ($item in $ExistingApps) {
+        if ($item.PSObject.Properties.Name -notcontains 'AppFilePath') {
+            continue
+        }
+
+        $path = [string]$item.AppFilePath
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            continue
+        }
+        $key = Normalize-PathString -Path $path
+        $isManaged = Test-ManagedAppPath -Path $path
+
+        if ($isManaged -and -not $PreserveStale -and -not $desiredByKey.ContainsKey($key)) {
+            $removedStale++
+            continue
+        }
+
+        if ($seen.ContainsKey($key)) {
+            continue
+        }
+
+        $isActive = $true
+        if ($item.PSObject.Properties.Name -contains 'IsActive' -and $null -ne $item.IsActive) {
+            $isActive = [bool]$item.IsActive
+        }
+
+        $copy = [pscustomobject][ordered]@{
+            AppFilePath           = $path
+            AlternateAppFilePaths = @()
+            IsActive              = $isActive
+        }
+
+        if ($isManaged -and $desiredByKey.ContainsKey($key)) {
+            if (-not $copy.IsActive) {
+                $activated++
+            }
+            $copy.IsActive = $true
+        }
+
+        if ($item.PSObject.Properties.Name -contains 'AlternateAppFilePaths' -and $item.AlternateAppFilePaths) {
+            foreach ($alternate in @($item.AlternateAppFilePaths)) {
+                if ($alternate -and ($PreserveStale -or -not (Test-ManagedAppPath -Path ([string]$alternate)))) {
+                    $copy.AlternateAppFilePaths += [string]$alternate
+                }
+            }
+        }
+
+        [void]$result.Add($copy)
+        $seen[$key] = $true
+    }
+
+    $added = 0
+    foreach ($path in $DesiredPaths) {
+        $key = Normalize-PathString -Path $path
+        if ($seen.ContainsKey($key)) {
+            continue
+        }
+
+        [void]$result.Add((New-CodexAppEntry -Path $path))
+        $seen[$key] = $true
+        $added++
+    }
+
+    [pscustomobject]@{
+        Apps          = @($result | ForEach-Object { $_ })
+        Added         = $added
+        Activated     = $activated
+        RemovedStale  = $removedStale
+        Total         = $result.Count
+    }
+}
+
+function Set-PropertyString {
+    param(
+        [Parameter(Mandatory)][object]$Object,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Value
+    )
+
+    if ($Object.PSObject.Properties.Name -contains $Name) {
+        $Object.$Name = $Value
+    }
+}
+
+function Get-BooleanSetting {
+    param([Parameter(Mandatory)][object]$Settings, [Parameter(Mandatory)][string]$Name)
+
+    if ($Settings.PSObject.Properties.Name -notcontains $Name) {
+        return $false
+    }
+
+    $value = [string]$Settings.$Name
+    return $value -eq 'true'
+}
+
+function Get-IncludeMode {
+    param([Parameter(Mandatory)][object]$Settings)
+
+    if ($Settings.PSObject.Properties.Name -notcontains 'SplitTunnelingMode') {
+        return $false
+    }
+
+    return ([string]$Settings.SplitTunnelingMode) -match '(?i)inverse|include'
+}
+
+function Get-CurrentState {
+    param([Parameter(Mandatory)][object]$ReadResult)
+
+    $codexApps = @($ReadResult.Apps | Where-Object {
+        $_.PSObject.Properties.Name -contains 'AppFilePath' -and
+        $_.AppFilePath -and
+        (Test-CodexPath -Path ([string]$_.AppFilePath))
+    })
+    $activeCodexApps = @($codexApps | Where-Object { $_.IsActive -eq $true })
+
+    [pscustomobject]@{
+        SettingsPath          = $ReadResult.Path
+        ListProperty          = $ReadResult.ListProperty
+        SplitTunnelingEnabled = Get-BooleanSetting -Settings $ReadResult.Settings -Name 'IsSplitTunnelingEnabled'
+        IncludeMode           = Get-IncludeMode -Settings $ReadResult.Settings
+        ExistingCodexCount    = $codexApps.Count
+        ActiveCodexCount      = $activeCodexApps.Count
+        ExistingAppCount      = @($ReadResult.Apps | ForEach-Object { $_ }).Count
+    }
+}
+
+function Stop-ProtonVpn {
+    $processes = @(Get-Process -Name 'ProtonVPN.Client', 'ProtonVPN' -ErrorAction SilentlyContinue)
+    if ($processes.Count -eq 0) {
+        return $false
+    }
+
+    foreach ($process in $processes) {
+        try {
+            if ($process.MainWindowHandle -ne 0) {
+                [void]$process.CloseMainWindow()
+            }
+        }
+        catch {
+            # Fall through to the bounded wait/force-close path.
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline) {
+        $remaining = @(Get-Process -Name 'ProtonVPN.Client', 'ProtonVPN' -ErrorAction SilentlyContinue)
+        if ($remaining.Count -eq 0) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    $remaining = @(Get-Process -Name 'ProtonVPN.Client', 'ProtonVPN' -ErrorAction SilentlyContinue)
+    foreach ($process in $remaining) {
+        Stop-Process -Id $process.Id -Force -ErrorAction Stop
+    }
+    return $true
+}
+
+function Test-ProtonVpnRunning {
+    return @(Get-Process -Name 'ProtonVPN.Client', 'ProtonVPN' -ErrorAction SilentlyContinue).Count -gt 0
+}
+
+function Start-ProtonVpn {
+    $launcher = 'C:\Program Files\Proton\VPN\ProtonVPN.Launcher.exe'
+    if (Test-Path -LiteralPath $launcher -PathType Leaf) {
+        Start-Process -FilePath $launcher | Out-Null
+        return
+    }
+
+    $versionRoot = 'C:\Program Files\Proton\VPN'
+    $client = Get-ChildItem -LiteralPath $versionRoot -Directory -Filter 'v*' -Force -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'ProtonVPN.Client.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+    if (-not $client) {
+        throw 'The Proton VPN launcher was not found after updating settings.'
+    }
+
+    Start-Process -FilePath $client | Out-Null
+}
+
+function Write-AtomicTextFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Text
+    )
+
+    $temp = "$Path.$([System.Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($temp, $Text, $utf8)
+        Move-Item -LiteralPath $temp -Destination $Path -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $temp -PathType Leaf) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-Refresh {
+    param(
+        [switch]$PreviewOnly,
+        [switch]$Restart,
+        [switch]$Enable,
+        [switch]$IncludeMode,
+        [switch]$IncludeChatGptClassic,
+        [switch]$PreserveStale,
+        [string]$ExplicitSettingsPath
+    )
+
+    $codex = Get-CodexExecutables -IncludeChatGptClassic:$IncludeChatGptClassic
+    $settingsPathResolved = Find-ProtonSettingsFile -ExplicitPath $ExplicitSettingsPath
+
+    $read = Read-ProtonSettings -Path $settingsPathResolved
+    $readWithPath = [pscustomobject]@{
+        Path         = $settingsPathResolved
+        Settings     = $read.Settings
+        ListProperty = $read.ListProperty
+        Apps         = $read.Apps
+        Raw          = $read.Raw
+    }
+    $stateBefore = Get-CurrentState -ReadResult $readWithPath
+    $merged = Merge-CodexApps -ExistingApps $read.Apps -DesiredPaths $codex.Paths -PreserveStale:$PreserveStale
+
+    if ($IncludeMode) {
+        Set-PropertyString -Object $read.Settings -Name 'SplitTunnelingMode' -Value 'Inverse'
+    }
+    if ($Enable) {
+        Set-PropertyString -Object $read.Settings -Name 'IsSplitTunnelingEnabled' -Value 'true'
+    }
+
+    $read.Settings.$($read.ListProperty) = ($merged.Apps | ConvertTo-Json -Depth 20 -Compress)
+    $newText = $read.Settings | ConvertTo-Json -Depth 20
+
+    $changed = $newText -ne $read.Raw
+    $backup = $null
+    $restarted = $false
+
+    if (-not $PreviewOnly -and $changed) {
+        $wasRunning = Test-ProtonVpnRunning
+        if ($wasRunning -and -not $Restart) {
+            throw 'Proton VPN is running. Close it first, or use the Restart Proton VPN option so it cannot overwrite the update.'
+        }
+
+        $stoppedForUpdate = $false
+        try {
+            if ($Restart -and $wasRunning) {
+                [void](Stop-ProtonVpn)
+                $stoppedForUpdate = $true
+            }
+
+            $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $backup = "$settingsPathResolved.codex-backup-$timestamp.json"
+            Copy-Item -LiteralPath $settingsPathResolved -Destination $backup -Force
+            Write-AtomicTextFile -Path $settingsPathResolved -Text $newText
+        }
+        finally {
+            if ($stoppedForUpdate) {
+                Start-ProtonVpn
+                $restarted = $true
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Changed               = $changed
+        DryRun                = [bool]$PreviewOnly
+        SettingsPath          = $settingsPathResolved
+        BackupPath            = $backup
+        ListProperty          = $read.ListProperty
+        SplitTunnelingEnabled = if ($Enable) { $true } else { $stateBefore.SplitTunnelingEnabled }
+        IncludeMode           = if ($IncludeMode) { $true } else { $stateBefore.IncludeMode }
+        IncludeChatGptClassic = [bool]$IncludeChatGptClassic
+        Added                 = $merged.Added
+        Activated             = $merged.Activated
+        RemovedStale          = $merged.RemovedStale
+        TotalIncludedApps     = $merged.Total
+        CodexExecutables      = @($codex.Paths)
+        OmpExecutables        = @($codex.Paths | Where-Object { Test-OmpPath -Path ([string]$_) })
+        OpencodeExecutables   = @($codex.Paths | Where-Object { Test-OpencodePath -Path ([string]$_) })
+        ChatGptClassicExecutables = @($codex.Paths | Where-Object { Test-ChatGptClassicPath -Path ([string]$_) })
+        DiscoverySources      = @($codex.Sources)
+        ProtonRestarted       = $restarted
+        Message               = if (-not $changed) { 'Managed app paths are already current.' } elseif ($PreviewOnly) { 'Preview only; no files were changed.' } else { 'Managed app paths were updated.' }
+    }
+}
+
+function Show-ErrorMessage {
+    param([Parameter(Mandatory)][string]$Message)
+
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show($Message, 'Codex, OMP, and OpenCode to Proton VPN', 'OK', 'Error') | Out-Null
+    }
+    catch {
+        Write-Error $Message
+    }
+}
+
+function New-Label {
+    param(
+        [Parameter(Mandatory)][string]$Text,
+        [Parameter(Mandatory)][int]$X,
+        [Parameter(Mandatory)][int]$Y,
+        [Parameter(Mandatory)][int]$Width,
+        [Parameter(Mandatory)][int]$Height
+    )
+
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $Text
+    $label.Location = New-Object System.Drawing.Point($X, $Y)
+    $label.Size = New-Object System.Drawing.Size($Width, $Height)
+    $label.AutoSize = $false
+    return $label
+}
+
+function Get-GuiDefaultOptions {
+    [pscustomobject]@{
+        IncludeMode      = $true
+        EnableSplitTunnel = $true
+    }
+}
+
+function Show-Gui {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Codex, OMP, and OpenCode to Proton VPN'
+    $form.StartPosition = 'CenterScreen'
+    $form.Size = New-Object System.Drawing.Size(700, 620)
+    $form.MinimumSize = New-Object System.Drawing.Size(620, 550)
+    $form.BackColor = [System.Drawing.Color]::FromArgb(25, 25, 30)
+    $form.ForeColor = [System.Drawing.Color]::White
+    $guiDefaults = Get-GuiDefaultOptions
+
+    $title = New-Label -Text 'Keep Codex, OMP, and OpenCode inside Proton VPN' -X 28 -Y 22 -Width 620 -Height 36
+    $title.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 18)
+    $form.Controls.Add($title)
+
+    $subtitle = New-Label -Text 'Refreshes versioned app executable paths after an update.' -X 30 -Y 62 -Width 620 -Height 26
+    $subtitle.ForeColor = [System.Drawing.Color]::FromArgb(185, 185, 195)
+    $form.Controls.Add($subtitle)
+
+    $status = New-Label -Text 'Scanning Codex, OMP, OpenCode, and Proton VPN...' -X 30 -Y 104 -Width 620 -Height 54
+    $status.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    $status.ForeColor = [System.Drawing.Color]::FromArgb(220, 220, 230)
+    $form.Controls.Add($status)
+
+    $pathsLabel = New-Label -Text 'Discovered include-app executables' -X 30 -Y 174 -Width 620 -Height 22
+    $pathsLabel.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 10)
+    $form.Controls.Add($pathsLabel)
+
+    $pathsBox = New-Object System.Windows.Forms.ListBox
+    $pathsBox.Location = New-Object System.Drawing.Point(30, 200)
+    $pathsBox.Size = New-Object System.Drawing.Size(620, 150)
+    $pathsBox.BackColor = [System.Drawing.Color]::FromArgb(39, 39, 47)
+    $pathsBox.ForeColor = [System.Drawing.Color]::White
+    $pathsBox.BorderStyle = 'FixedSingle'
+    $form.Controls.Add($pathsBox)
+
+    $restart = New-Object System.Windows.Forms.CheckBox
+    $restart.Text = 'Restart Proton VPN after updating (may briefly disconnect VPN)'
+    $restart.Location = New-Object System.Drawing.Point(30, 370)
+    $restart.Size = New-Object System.Drawing.Size(620, 28)
+    $restart.Checked = $true
+    $restart.ForeColor = [System.Drawing.Color]::White
+    $form.Controls.Add($restart)
+
+    $includeMode = New-Object System.Windows.Forms.CheckBox
+    $includeMode.Text = 'Also switch Proton VPN to Include mode'
+    $includeMode.Location = New-Object System.Drawing.Point(30, 402)
+    $includeMode.Size = New-Object System.Drawing.Size(620, 28)
+    $includeMode.Checked = $guiDefaults.IncludeMode
+    $includeMode.ForeColor = [System.Drawing.Color]::White
+    $form.Controls.Add($includeMode)
+
+    $enable = New-Object System.Windows.Forms.CheckBox
+    $enable.Text = 'Also turn Split Tunneling on'
+    $enable.Location = New-Object System.Drawing.Point(30, 434)
+    $enable.Size = New-Object System.Drawing.Size(620, 28)
+    $enable.Checked = $guiDefaults.EnableSplitTunnel
+    $enable.ForeColor = [System.Drawing.Color]::White
+    $form.Controls.Add($enable)
+
+    $chatGptClassic = New-Object System.Windows.Forms.CheckBox
+    $chatGptClassic.Text = 'Also include Microsoft Store ChatGPT Classic'
+    $chatGptClassic.Location = New-Object System.Drawing.Point(30, 466)
+    $chatGptClassic.Size = New-Object System.Drawing.Size(620, 28)
+    $chatGptClassic.ForeColor = [System.Drawing.Color]::White
+    $form.Controls.Add($chatGptClassic)
+
+    $cleanup = New-Object System.Windows.Forms.CheckBox
+    $cleanup.Text = 'Remove stale Codex/OMP/OpenCode/ChatGPT paths from previous updates'
+    $cleanup.Location = New-Object System.Drawing.Point(30, 498)
+    $cleanup.Size = New-Object System.Drawing.Size(620, 28)
+    $cleanup.Checked = $true
+    $cleanup.ForeColor = [System.Drawing.Color]::White
+    $form.Controls.Add($cleanup)
+
+    $apply = New-Object System.Windows.Forms.Button
+    $apply.Text = 'Refresh include-app paths'
+    $apply.Location = New-Object System.Drawing.Point(490, 537)
+    $apply.Size = New-Object System.Drawing.Size(160, 34)
+    $apply.BackColor = [System.Drawing.Color]::FromArgb(109, 76, 255)
+    $apply.ForeColor = [System.Drawing.Color]::White
+    $apply.FlatStyle = 'Flat'
+    $form.Controls.Add($apply)
+    $form.AcceptButton = $apply
+
+    $close = New-Object System.Windows.Forms.Button
+    $close.Text = 'Close'
+    $close.Location = New-Object System.Drawing.Point(390, 537)
+    $close.Size = New-Object System.Drawing.Size(90, 34)
+    $close.BackColor = [System.Drawing.Color]::FromArgb(60, 60, 70)
+    $close.ForeColor = [System.Drawing.Color]::White
+    $close.FlatStyle = 'Flat'
+    $form.Controls.Add($close)
+    $close.Add_Click({ $form.Close() })
+
+    $refreshScan = {
+        $apply.Enabled = $false
+        $pathsBox.Items.Clear()
+        try {
+            $scan = Invoke-Refresh -PreviewOnly -IncludeChatGptClassic:$chatGptClassic.Checked
+            foreach ($path in $scan.CodexExecutables) {
+                [void]$pathsBox.Items.Add($path)
+            }
+
+            $modeText = if ($scan.IncludeMode) { 'Include mode' } else { 'current mode' }
+            $onText = if ($scan.SplitTunnelingEnabled) { 'on' } else { 'off' }
+            $ompText = "; OMP: $($scan.OmpExecutables.Count); OpenCode: $($scan.OpencodeExecutables.Count)"
+            $chatGptText = if ($chatGptClassic.Checked) { "; ChatGPT Classic: $($scan.ChatGptClassicExecutables.Count)" } else { '' }
+            $status.Text = "Found $($scan.CodexExecutables.Count) executable(s)$ompText$chatGptText. Proton Split Tunneling is $onText; $modeText.\r\n$($scan.SettingsPath)"
+            $status.ForeColor = [System.Drawing.Color]::FromArgb(220, 220, 230)
+            if ($scan.IncludeMode) {
+                $includeMode.Checked = $false
+            }
+            if ($scan.SplitTunnelingEnabled) {
+                $enable.Checked = $false
+            }
+            $apply.Enabled = $true
+        }
+        catch {
+            $status.Text = $_.Exception.Message
+            $status.ForeColor = [System.Drawing.Color]::FromArgb(255, 140, 140)
+            Show-ErrorMessage -Message $_.Exception.Message
+        }
+    }
+
+    & $refreshScan
+    $chatGptClassic.Add_CheckedChanged({ & $refreshScan })
+
+    $apply.Add_Click({
+        $apply.Enabled = $false
+        $close.Enabled = $false
+        try {
+            $result = Invoke-Refresh -Restart:$restart.Checked -Enable:$enable.Checked -IncludeMode:$includeMode.Checked -IncludeChatGptClassic:$chatGptClassic.Checked -PreserveStale:(-not $cleanup.Checked)
+            $summary = @(
+                $result.Message,
+                "Added: $($result.Added)    Activated: $($result.Activated)    Removed stale: $($result.RemovedStale)",
+                "Included app entries: $($result.TotalIncludedApps)",
+                "Backup: $($result.BackupPath)",
+                '',
+                'If Proton VPN was connected, reconnect it before starting Codex, OMP, or OpenCode.'
+            ) -join "\r\n"
+            [System.Windows.Forms.MessageBox]::Show($summary, 'Codex, OMP, and OpenCode to Proton VPN', 'OK', 'Information') | Out-Null
+            $form.Close()
+        }
+        catch {
+            Show-ErrorMessage -Message $_.Exception.Message
+            $apply.Enabled = $true
+            $close.Enabled = $true
+        }
+    })
+
+    [void]$form.ShowDialog()
+}
+
+function Invoke-SelfTest {
+    $guiDefaults = Get-GuiDefaultOptions
+    if (-not $guiDefaults.IncludeMode -or -not $guiDefaults.EnableSplitTunnel) {
+        throw 'Self-test failed: GUI defaults must select Include mode and enable Split Tunneling.'
+    }
+
+    $base = if ($TestRoot) { $TestRoot } else { Join-Path ([System.IO.Path]::GetTempPath()) ("$($script:AppName)-selftest-" + [System.Guid]::NewGuid().ToString('N')) }
+    New-Item -ItemType Directory -Path $base -Force | Out-Null
+
+    $fixture = Join-Path $base 'UserSettings.fixture.json'
+    $oldCodex = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.519.3891.0_x64__2p2nqsd0c76g0\app\Codex.exe'
+    $oldRuntime = 'C:\Users\Edward\.codex\.sandbox-bin\codex-command-runner-old.exe'
+    $oldOmp = 'C:\Users\Edward\AppData\Local\omp\omp.exe'
+    $oldOpencodeDesktop = 'C:\Users\Edward\AppData\Local\Programs\@opencode-aidesktop\OpenCode.exe'
+    $oldOpencodeCli = 'C:\nvm4w\nodejs\node_modules\opencode-ai\node_modules\opencode-windows-x64\bin\opencode.exe'
+    $oldChatGpt = 'C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.150.0_x64__2p2nqsd0c76g0\app\ChatGPT Classic.exe'
+    $otherApp = 'C:\Program Files\Mozilla Firefox\firefox.exe'
+    $fixtureObject = [ordered]@{
+        IsSplitTunnelingEnabled      = 'false'
+        SplitTunnelingMode           = 'Standard'
+        SplitTunnelingInverseAppsList = (@(
+            [ordered]@{ AppFilePath = $oldCodex; AlternateAppFilePaths = @(); IsActive = $true },
+            [ordered]@{ AppFilePath = $oldRuntime; AlternateAppFilePaths = @(); IsActive = $true },
+            [ordered]@{ AppFilePath = $oldOmp; AlternateAppFilePaths = @(); IsActive = $true },
+            [ordered]@{ AppFilePath = $oldOpencodeDesktop; AlternateAppFilePaths = @(); IsActive = $true },
+            [ordered]@{ AppFilePath = $oldOpencodeCli; AlternateAppFilePaths = @(); IsActive = $true },
+            [ordered]@{ AppFilePath = $oldChatGpt; AlternateAppFilePaths = @(); IsActive = $true },
+            [ordered]@{ AppFilePath = $otherApp; AlternateAppFilePaths = @(); IsActive = $false }
+        ) | ConvertTo-Json -Depth 10 -Compress)
+    }
+    $fixtureText = $fixtureObject | ConvertTo-Json -Depth 10
+    Write-AtomicTextFile -Path $fixture -Text $fixtureText
+
+    $testLocalAppData = Join-Path $base 'LocalAppData'
+    $testStorage = Join-Path $testLocalAppData 'Proton\Proton VPN\Storage'
+    New-Item -ItemType Directory -Path $testStorage -Force | Out-Null
+    $liveSettings = Join-Path $testStorage 'UserSettings.fixture.json'
+    $backupSettings = "$liveSettings.codex-backup-20990101-000000.json"
+    Write-AtomicTextFile -Path $liveSettings -Text $fixtureText
+    Write-AtomicTextFile -Path $backupSettings -Text $fixtureText
+    [System.IO.File]::SetLastWriteTime($liveSettings, (Get-Date).AddMinutes(-1))
+    [System.IO.File]::SetLastWriteTime($backupSettings, (Get-Date))
+
+    $previousLocalAppData = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = $testLocalAppData
+        $selectedSettings = Find-ProtonSettingsFile
+    }
+    finally {
+        $env:LOCALAPPDATA = $previousLocalAppData
+    }
+    if ((Normalize-PathString -Path $selectedSettings) -ne (Normalize-PathString -Path $liveSettings)) {
+        throw 'Self-test failed: Proton settings discovery selected a backup instead of the live settings file.'
+    }
+
+    $newCodex = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.727.6591.0_x64__2p2nqsd0c76g0\app\Codex.exe'
+    $newRunner = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.727.6591.0_x64__2p2nqsd0c76g0\app\resources\cua_node\bin\node.exe'
+    $newOmp = 'C:\Users\Edward\.bun\bin\omp.exe'
+    $newOpencodeDesktop = 'C:\Users\Edward\AppData\Local\Programs\@opencode-aidesktop\OpenCode.exe'
+    $newOpencodeCli = 'C:\nvm4w\nodejs\node_modules\opencode-ai\node_modules\opencode-windows-x64-baseline\bin\opencode.exe'
+    $newOpencodeHelper = 'C:\Users\Edward\AppData\Local\Programs\@opencode-aidesktop\resources\elevate.exe'
+    $newChatGpt = 'C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.190.0_x64__2p2nqsd0c76g0\app\ChatGPT Classic.exe'
+    $raw = Read-ProtonSettings -Path $fixture
+    $merge = Merge-CodexApps -ExistingApps $raw.Apps -DesiredPaths @($newCodex, $newRunner, $newOmp, $newOpencodeDesktop, $newOpencodeCli, $newOpencodeHelper, $newChatGpt)
+
+    if ($merge.Added -ne 6 -or $merge.RemovedStale -ne 5 -or
+        @($merge.Apps | Where-Object { $_.AppFilePath -eq $otherApp }).Count -ne 1 -or
+        @($merge.Apps | Where-Object { $_.AppFilePath -eq $newOmp }).Count -ne 1 -or
+        @($merge.Apps | Where-Object { $_.AppFilePath -eq $newOpencodeDesktop }).Count -ne 1 -or
+        @($merge.Apps | Where-Object { $_.AppFilePath -eq $newOpencodeCli }).Count -ne 1 -or
+        @($merge.Apps | Where-Object { $_.AppFilePath -eq $newOpencodeHelper }).Count -ne 1 -or
+        @($merge.Apps | Where-Object { $_.AppFilePath -eq $newChatGpt }).Count -ne 1) {
+        $paths = @($merge.Apps | ForEach-Object { $_.AppFilePath }) -join '; '
+        throw 'Self-test failed: stale managed-app replacement or non-managed-app preservation is incorrect.'
+    }
+
+    if (-not (Test-CodexPath -Path 'C:\Users\Edward\AppData\Local\codex-router\.venv\Scripts\python.exe') -or
+        -not (Test-CodexPath -Path 'C:\Users\Edward\AppData\Local\OpenAI\Codex\runtimes\cua_node\current\bin\node.exe')) {
+        throw 'Self-test failed: Codex-router and per-user runtime paths were not classified as managed.'
+    }
+
+    if (-not (Test-OmpPath -Path $oldOmp) -or -not (Test-OmpPath -Path $newOmp)) {
+        throw 'Self-test failed: OMP binary and Bun shim paths were not classified as managed.'
+    }
+
+    if (-not (Test-OpencodePath -Path $oldOpencodeDesktop) -or
+        -not (Test-OpencodePath -Path $oldOpencodeCli) -or
+        -not (Test-OpencodePath -Path $newOpencodeCli) -or
+        -not (Test-OpencodePath -Path $newOpencodeHelper) -or
+        -not (Test-ManagedAppPath -Path $newOpencodeDesktop)) {
+        throw 'Self-test failed: OpenCode desktop and CLI paths were not classified as managed.'
+    }
+
+    Set-PropertyString -Object $raw.Settings -Name 'SplitTunnelingMode' -Value 'Inverse'
+    Set-PropertyString -Object $raw.Settings -Name 'IsSplitTunnelingEnabled' -Value 'true'
+    $raw.Settings.$($raw.ListProperty) = ($merge.Apps | ConvertTo-Json -Depth 20 -Compress)
+    Write-AtomicTextFile -Path $fixture -Text ($raw.Settings | ConvertTo-Json -Depth 20)
+    $roundTrip = Read-ProtonSettings -Path $fixture
+
+    if ($roundTrip.Settings.IsSplitTunnelingEnabled -ne 'true' -or
+        $roundTrip.Settings.SplitTunnelingMode -ne 'Inverse' -or
+        @($roundTrip.Apps | Where-Object { $_.AppFilePath -eq $newCodex }).Count -ne 1) {
+        throw 'Self-test failed: JSON round-trip did not preserve the updated include list.'
+    }
+
+    [pscustomobject]@{
+        Passed       = $true
+        Fixture      = $fixture
+        Added        = $merge.Added
+        RemovedStale = $merge.RemovedStale
+        Message      = 'All CodexProtonVpn self-tests passed, including GUI defaults, OMP, OpenCode, and ChatGPT Classic handling.'
+    }
+}
+
+function Test-IsAdministrator {
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Start-ElevatedGui {
+    $hostPath = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+    if (-not $hostPath) {
+        $hostPath = 'powershell.exe'
+    }
+
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Mode Gui'
+    Start-Process -FilePath $hostPath -ArgumentList $arguments -Verb RunAs | Out-Null
+}
+
+if ($Mode -eq 'Gui' -and -not (Test-IsAdministrator)) {
+    Start-ElevatedGui
+    exit 0
+}
+
+try {
+    switch ($Mode) {
+        'Gui' {
+            Show-Gui
+        }
+        'Scan' {
+            $result = Invoke-Refresh -PreviewOnly -IncludeChatGptClassic:$IncludeChatGptClassic -PreserveStale:$KeepStale -ExplicitSettingsPath $SettingsPath
+            if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
+        }
+        'Apply' {
+            $result = Invoke-Refresh -PreviewOnly:$DryRun -Restart:$RestartProton -Enable:$EnableSplitTunnel -IncludeMode:$SetIncludeMode -IncludeChatGptClassic:$IncludeChatGptClassic -PreserveStale:$KeepStale -ExplicitSettingsPath $SettingsPath
+            if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
+        }
+        'SelfTest' {
+            $result = Invoke-SelfTest
+            if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
+        }
+    }
+}
+catch {
+    if ($Mode -eq 'Gui') {
+        Show-ErrorMessage -Message $_.Exception.Message
+        exit 1
+    }
+    throw
+}
