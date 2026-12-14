@@ -4,9 +4,13 @@ This Windows utility refreshes the Proton VPN split-tunnel include-app list for 
 
 ## One-click use
 
-Double-click `Add-Codex-to-ProtonVPN.cmd`. Proton protects its settings file, so the launcher requests Administrator access automatically.
+Double-click `Add-Codex-to-ProtonVPN.cmd` after updating Codex. Approve the Administrator prompt. The launcher uses `-Mode Gui -CodexOnly`: it previews missing and disabled rules, then rescans when you click **Apply Include mode**. No watcher or schedule is installed.
 
-The window preselects both **Also switch Proton VPN to Include mode** and **Also turn Split Tunneling on**, so Codex, OMP, and OpenCode can be the only selected app group. Select **Also include Microsoft Store ChatGPT Classic** if needed, then apply and reconnect the VPN before starting Codex, OMP, or OpenCode.
+The launcher never stops Proton or edits settings while its client is running. Keep the window open. When a brief interruption is safe, quit Proton from the tray, click **Apply Include mode**, then reopen Proton and connect before using Codex. The tool backs up the settings and verifies the saved mode, enabled flag and active paths. This does not test the VPN connection.
+
+The scan covers the registered Store app, direct and versioned per-user binaries, runtimes, npm CLI (including NVM targets), VS Code and Insiders extensions, sandbox runners and bundled plugins. It preserves existing rules, including unrelated apps, and does not add global Node, worktrees or other clients. Include mode changes routing for apps outside the enabled list.
+
+For the original multi-app window, run `powershell.exe -NoProfile -File .\CodexProtonVpn.ps1 -Mode Gui` without `-CodexOnly`. That window has separate restart and cleanup options.
 
 The refresh includes active router Node/Python/LiteLLM/Electron processes, installed Codex helpers, OMP-specific executables such as `%LOCALAPPDATA%\omp\omp.exe` and `%USERPROFILE%\.bun\bin\omp.exe`, and OpenCode executables such as `%LOCALAPPDATA%\Programs\@opencode-aidesktop\OpenCode.exe` plus the npm `opencode-ai` CLI binaries. OMP configuration and sessions remain under `%USERPROFILE%\.omp\agent`; that directory is not an application and is not added to Proton VPN.
 
@@ -14,7 +18,7 @@ Generic shared programs such as Git Bash, Git, Node.js, and Chrome are not added
 
 ## Command line
 
-On-demand checks use `-Mode Auto -Json`; no schedule or background watcher is installed. This scans all Codex bundle/runtime executables, cached primary runtimes, installed VS Code Codex extensions, and stable plugin `latest` aliases. It adds missing paths and enables Include mode only when Proton's client is closed. While Proton is running it reports `Pending: true` and leaves settings and the VPN connection untouched. It never closes or restarts Proton. Run the command again after closing Proton yourself when safe, then start Proton yourself after the update has been applied. The `.cmd` launcher still opens the existing GUI; its restart option remains separate from Auto mode.
+Use `-Mode Scan -CodexOnly -Json` for a read-only check or `-Mode Auto -CodexOnly -Json` for an on-demand refresh. Auto returns `Pending: true` if changes are needed while Proton is running. Run it again after quitting Proton yourself when safe, then reopen and connect. Without `-CodexOnly` the command line retains multi-app discovery.
 
 Run `powershell.exe -NoProfile -File .\Verify-AutoRefresh.ps1` to verify the no-interruption rule without accessing Proton settings.
 
