@@ -10,6 +10,7 @@ param(
     [switch]$SetIncludeMode,
     [switch]$IncludeChatGptClassic,
     [switch]$CodexOnly,
+    [switch]$Watch,
     [switch]$KeepStale,
     [string]$SettingsPath,
     [string]$TestRoot
@@ -91,13 +92,26 @@ function Get-CodexExecutables {
     # The package manager can locate the current app even when WindowsApps
     # cannot be listed and Codex is closed.
     $storeApps = @()
+    $runtimeRoots = @((Join-Path $primaryRuntimeRoot 'codex-primary-runtime'))
     try {
-        $storeApps = @(Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop |
-            Where-Object { $_.InstallLocation } |
-            ForEach-Object { Join-Path $_.InstallLocation 'app' })
+        foreach ($package in Get-AppxPackage -Name 'OpenAI.Codex*' -ErrorAction Stop) {
+            if (-not $package.InstallLocation) { continue }
+            if ($package.Name -eq 'OpenAI.Codex') {
+                $storeApps += Join-Path $package.InstallLocation 'app'
+            }
+            elseif ($package.Name -like 'OpenAI.CodexPrimaryRuntime.*') {
+                $runtimeRoots += $package.InstallLocation
+            }
+        }
     }
     catch { Write-Verbose "Package lookup unavailable: $($_.Exception.Message)" }
     foreach ($app in $storeApps) { Add-UniquePath -List $rootCandidates -Path $app }
+    # Runtime packages update independently. The running version can lag the newest one.
+    foreach ($runtime in $runtimeRoots) {
+        foreach ($relative in @('node\bin\node.exe', 'python\python.exe', 'python\pythonw.exe', 'native\powershell\pwsh.exe')) {
+            Add-UniquePath -List $paths -Path (Join-Path $runtime "dependencies\$relative")
+        }
+    }
 
     if ($CodexOnly) {
         if (-not $storeApps.Count) {
@@ -108,9 +122,6 @@ function Get-CodexExecutables {
         }
         foreach ($folder in @('.sandbox-bin', 'plugins\.plugin-appserver', 'plugins\cache\openai-bundled')) {
             Add-UniquePath -List $rootCandidates -Path (Join-Path $codexHome $folder)
-        }
-        foreach ($relative in @('node\bin\node.exe', 'python\python.exe', 'python\pythonw.exe', 'native\powershell\pwsh.exe')) {
-            Add-UniquePath -List $paths -Path (Join-Path $primaryRuntimeRoot "codex-primary-runtime\dependencies\$relative")
         }
         # npm launches its native client via a shim. Cover both the NVM link
         # and its target without adding every global Node application.
@@ -124,12 +135,12 @@ function Get-CodexExecutables {
         foreach ($prefix in $npmRoots) {
             if ($prefix) { Add-UniquePath -List $rootCandidates -Path (Join-Path $prefix 'node_modules\@openai\codex') }
         }
-        Get-Process -Name 'ChatGPT','codex' -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-Process -Name 'ChatGPT','codex','node','pwsh','python','pythonw' -ErrorAction SilentlyContinue | ForEach-Object {
             if ($_.Path -match '^(.*\\OpenAI\.Codex_[^\\]+\\app)\\') {
                 if ($Matches[1] -notin $storeApps) { $storeApps += $Matches[1] }
                 Add-UniquePath -List $rootCandidates -Path $Matches[1]
             }
-            elseif ($_.Path -and $_.ProcessName -eq 'codex') {
+            elseif ($_.Path -and ($_.ProcessName -eq 'codex' -or $_.Path -match '\\WindowsApps\\OpenAI\.CodexPrimaryRuntime\.[^\\]+\\dependencies\\')) {
                 Add-UniquePath -List $paths -Path $_.Path
             }
         }
@@ -898,19 +909,25 @@ function Invoke-Refresh {
 }
 
 function Invoke-AutoRefresh {
-    $preview = Invoke-Refresh -PreviewOnly -PreserveStale
+    param([string]$ExplicitSettingsPath)
+    $preview = Invoke-Refresh -PreviewOnly -PreserveStale -ExplicitSettingsPath $ExplicitSettingsPath
     $pending = $preview.Added -gt 0 -or $preview.Activated -gt 0 -or
         -not $preview.IncludeMode -or -not $preview.SplitTunnelingEnabled
-    if ($pending -and -not (Test-ProtonVpnRunning)) {
-        $result = Invoke-Refresh -Enable -IncludeMode -PreserveStale
+    if ($pending -and -not $DryRun -and -not (Test-ProtonVpnRunning)) {
+        $result = Invoke-Refresh -Enable -IncludeMode -PreserveStale -ExplicitSettingsPath $preview.SettingsPath
         $result | Add-Member -NotePropertyName Pending -NotePropertyValue $false
         return $result
     }
     $preview | Add-Member -NotePropertyName Pending -NotePropertyValue $pending
-    if ($pending) {
+    if ($pending -and -not $DryRun) {
         $preview.Message = 'Update pending: Proton VPN is running. No settings changed; close Proton yourself when safe, then run this command again to apply.'
     }
     return $preview
+}
+
+function Test-CodexDeployment {
+    param([object[]]$Values)
+    return [bool]($Values -match '^OpenAI\.Codex(?:_|PrimaryRuntime\.)')
 }
 
 function Show-ErrorMessage {
@@ -1058,15 +1075,27 @@ function Show-Gui {
         }
         $pathsBox.Height = 250
         $pathsBox.HorizontalScrollbar = $true
-        $form.Controls.Add((New-Label -Text 'This tool never closes Proton. When safe, quit Proton from the tray, click Apply, then reopen Proton and connect before using Codex.' -X 30 -Y 465 -Width 610 -Height 56))
+        $hint = New-Label -Text 'This tool never closes Proton. When safe, quit Proton from the tray, click Apply, then reopen Proton and connect before using Codex.' -X 30 -Y 465 -Width 610 -Height 56
+        $form.Controls.Add($hint)
         $apply.Text = 'Apply Include mode'
+        if ($Watch) {
+            $subtitle.Text = 'Watching Codex Store updates while this window is open. Minimize to keep watching.'
+            $hint.Text = 'Changes apply automatically when Proton is closed. This tool never disconnects you. Close this window to stop watching.'
+            $apply.Text = 'Rescan now'
+        }
     }
 
     $refreshScan = {
         $apply.Enabled = $false
         $pathsBox.Items.Clear()
         try {
-            $scan = Invoke-Refresh -PreviewOnly -IncludeChatGptClassic:$chatGptClassic.Checked
+            if ($Watch) {
+                $scan = Invoke-AutoRefresh
+                $monitor.Pending = $scan.Pending
+            }
+            else {
+                $scan = Invoke-Refresh -PreviewOnly -IncludeChatGptClassic:$chatGptClassic.Checked
+            }
             foreach ($path in $scan.CodexExecutables) {
                 [void]$pathsBox.Items.Add($path)
             }
@@ -1084,13 +1113,76 @@ function Show-Gui {
                 if ($scan.IncludeMode) { $includeMode.Checked = $false }
                 if ($scan.SplitTunnelingEnabled) { $enable.Checked = $false }
             }
+            if ($Watch) {
+                if ($scan.Pending) {
+                    $status.Text += "`r`nWaiting for you to quit Proton from the tray when safe. No changes made."
+                    $form.Text = 'Codex update pending - waiting for Proton to close'
+                }
+                elseif ($scan.Changed) {
+                    $status.Text = "Verified Include mode. Added: $($scan.Added). Activated: $($scan.Activated).`r`nReopen Proton and connect before using Codex."
+                    $form.Text = 'Codex rules saved - reconnect Proton'
+                }
+                else { $form.Text = 'Codex rules current - watching for updates' }
+            }
             $apply.Enabled = $true
         }
         catch {
             $status.Text = $_.Exception.Message
             $status.ForeColor = [System.Drawing.Color]::FromArgb(255, 140, 140)
-            Show-ErrorMessage -Message $_.Exception.Message
+            if ($Watch) {
+                $monitor.Pending = $false
+                $form.Text = 'Codex refresh failed - rescan required'
+                $apply.Enabled = $true
+            }
+            else { Show-ErrorMessage -Message $_.Exception.Message }
         }
+    }
+
+    if ($Watch) {
+        $monitor = @{ Pending = $false }
+        $source = 'CodexDeployment-' + [guid]::NewGuid()
+        $query = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new(
+            'Microsoft-Windows-AppXDeploymentServer/Operational',
+            [System.Diagnostics.Eventing.Reader.PathType]::LogName, '*[System[EventID=400]]')
+        $listener = [System.Diagnostics.Eventing.Reader.EventLogWatcher]::new($query)
+        # Drain queued events on the UI thread. Only a deployment or pending
+        # client exit triggers a scan; no scheduled scans or background task.
+        $timer = New-Object System.Windows.Forms.Timer
+        $timer.Interval = 1500
+        $timer.Add_Tick({
+            $rescan = $monitor.Pending -and -not (Test-ProtonVpnRunning)
+            foreach ($eventItem in @(Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue)) {
+                $record = $eventItem.SourceEventArgs.EventRecord
+                try {
+                    if ($eventItem.SourceEventArgs.EventException) {
+                        $subtitle.Text = 'Windows update events unavailable. Use Rescan now or reopen this window.'
+                    }
+                    elseif (Test-CodexDeployment -Values @($record.Properties | ForEach-Object { $_.Value })) { $rescan = $true }
+                }
+                finally {
+                    if ($record) { $record.Dispose() }
+                    Remove-Event -EventIdentifier $eventItem.EventIdentifier
+                }
+            }
+            if ($rescan) { & $refreshScan }
+        })
+        $apply.Add_Click({ & $refreshScan })
+        try {
+            try {
+                Register-ObjectEvent -InputObject $listener -EventName EventRecordWritten -SourceIdentifier $source
+                $listener.Enabled = $true
+            }
+            catch { $subtitle.Text = 'Windows update events unavailable. Use Rescan now or reopen this window.' }
+            & $refreshScan
+            $timer.Start()
+            [void]$form.ShowDialog()
+        }
+        finally {
+            $timer.Dispose()
+            Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+            $listener.Dispose()
+        }
+        return
     }
 
     & $refreshScan
@@ -1128,6 +1220,11 @@ function Show-Gui {
 
 function Invoke-SelfTest {
     $CodexOnly = $false
+    if (-not (Test-CodexDeployment -Values @(6, 'OpenAI.Codex_26.1212.2500.0_x64__example')) -or
+        -not (Test-CodexDeployment -Values @(1, 'OpenAI.CodexPrimaryRuntime.v26-1214-906-0_26.1214.906.0_x64__example')) -or
+        (Test-CodexDeployment -Values @(1, 'OpenAI.ChatGPT-Desktop_1.0_x64__example'))) {
+        throw 'Self-test failed: unexpected Store update selection.'
+    }
     $guiDefaults = Get-GuiDefaultOptions
     if (-not $guiDefaults.IncludeMode -or -not $guiDefaults.EnableSplitTunnel) {
         throw 'Self-test failed: GUI defaults must select Include mode and enable Split Tunneling.'
@@ -1258,12 +1355,20 @@ function Invoke-SelfTest {
         throw 'Self-test failed: running Proton should block changes.'
     }
     catch { if ($_.Exception.Message -notlike 'Proton is still running*') { throw } }
-    if ([IO.File]::ReadAllText($fixture) -cne $before) { throw 'Running client settings changed.' }
+    $pendingScan = Invoke-AutoRefresh -ExplicitSettingsPath $fixture
+    if (-not $pendingScan.Pending -or [IO.File]::ReadAllText($fixture) -cne $before) {
+        throw 'Automatic refresh did not defer while Proton was running.'
+    }
+    # A second release can arrive before the user quits Proton.
+    $nextVersion = Join-Path $fixtureBin 'next-version\codex.exe'
+    New-Item -ItemType Directory -Path (Split-Path $nextVersion) | Out-Null
+    New-Item -ItemType File -Path $nextVersion | Out-Null
     $running = $false
-    $updated = Invoke-Refresh -ExplicitSettingsPath $fixture
-    $again = Invoke-Refresh -ExplicitSettingsPath $fixture
+    $updated = Invoke-AutoRefresh -ExplicitSettingsPath $fixture
+    $again = Invoke-AutoRefresh -ExplicitSettingsPath $fixture
     $saved = Read-ProtonSettings -Path $fixture
-    if ($updated.Added -ne 1 -or $updated.Activated -ne 1 -or $again.Changed -or
+    if ($updated.Pending -or $updated.Added -ne 2 -or $updated.Activated -ne 1 -or $again.Changed -or
+        $nextVersion -notin $saved.Apps.AppFilePath -or
         [IO.File]::ReadAllText($updated.BackupPath) -cne $before -or
         $saved.Settings.SplitTunnelingMode -ne 'Inverse' -or $saved.Settings.IsSplitTunnelingEnabled -ne 'true' -or
         $saved.Apps[1].IsActive -or $saved.Apps[1].Extra -ne 1 -or $saved.Apps[1].AlternateAppFilePaths[0] -ne 'other') {
@@ -1298,7 +1403,12 @@ function Start-ElevatedGui {
 
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Mode Gui'
     if ($CodexOnly) { $arguments += ' -CodexOnly' }
+    if ($Watch) { $arguments += ' -Watch' }
     Start-Process -FilePath $hostPath -ArgumentList $arguments -Verb RunAs | Out-Null
+}
+
+if ($Watch -and ($Mode -ne 'Gui' -or -not $CodexOnly -or $DryRun -or $RestartProton -or $SettingsPath)) {
+    throw 'Watch requires -Mode Gui -CodexOnly without restart, dry-run or settings overrides.'
 }
 
 if ($Mode -eq 'Gui' -and -not (Test-IsAdministrator)) {
@@ -1320,7 +1430,7 @@ try {
             if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
         }
         'Auto' {
-            $result = Invoke-AutoRefresh
+            $result = Invoke-AutoRefresh -ExplicitSettingsPath $SettingsPath
             if ($Json) { $result | ConvertTo-Json -Depth 10 } else { $result | Format-List }
         }
         'SelfTest' {

@@ -4,9 +4,11 @@ This Windows utility refreshes the Proton VPN split-tunnel include-app list for 
 
 ## One-click use
 
-Double-click `Add-Codex-to-ProtonVPN.cmd` after updating Codex. Approve the Administrator prompt. The launcher uses `-Mode Gui -CodexOnly`: it previews missing and disabled rules, then rescans when you click **Apply Include mode**. No watcher or schedule is installed.
+Double-click `Add-Codex-to-ProtonVPN.cmd` and approve the Administrator prompt. The launcher uses `-Mode Gui -CodexOnly -Watch`. It scans immediately and listens for successful Windows Store deployments of Codex and its separate primary runtime. Leave the window open or minimized. Closing it ends monitoring; nothing runs at login or on a schedule. Reopening it catches updates missed while closed.
 
-The launcher never stops Proton or edits settings while its client is running. Keep the window open. When a brief interruption is safe, quit Proton from the tray, click **Apply Include mode**, then reopen Proton and connect before using Codex. The tool backs up the settings and verifies the saved mode, enabled flag and active paths. This does not test the VPN connection.
+If Proton is closed, the launcher automatically adds and activates missing rules and enables Split Tunneling in Include mode. If Proton is running it waits. When a brief interruption is safe, quit Proton from the tray, **wait for the tool to confirm the save**, then reopen Proton and connect. The tool never stops or restarts Proton. It backs up the settings and checks the saved mode, enabled flag and active paths. This does not test the VPN connection.
+
+Use **Rescan now** for standalone npm or VS Code updates, if Windows deployment events are unavailable, or to retry a failed scan. For a manual preview and Apply button, use `-Mode Gui -CodexOnly` without `-Watch`.
 
 The scan covers the registered Store app, direct and versioned per-user binaries, runtimes, npm CLI (including NVM targets), VS Code and Insiders extensions, sandbox runners and bundled plugins. It preserves existing rules, including unrelated apps, and does not add global Node, worktrees or other clients. Include mode changes routing for apps outside the enabled list.
 
