@@ -4,13 +4,15 @@ This Windows utility refreshes the Proton VPN split-tunnel include-app list for 
 
 ## One-click use
 
-Double-click `Add-Codex-to-ProtonVPN.cmd` and approve the Administrator prompt. The launcher uses `-Mode Gui -CodexOnly -Watch`. It scans immediately and listens for successful Windows Store deployments of Codex and its separate primary runtime. Leave the window open or minimized. Closing it ends monitoring; nothing runs at login or on a schedule. Reopening it catches updates missed while closed.
+Double-click `Add-Codex-to-ProtonVPN.cmd` and approve the Administrator prompt. The launcher uses `-Mode Gui -CodexOnly -CoreOnly -Watch`. It scans immediately and listens for Store deployments while open or minimized. Closing it ends monitoring; nothing runs at login or on a schedule.
 
 If Proton is closed, the launcher automatically adds and activates missing rules and enables Split Tunneling in Include mode. If Proton is running it waits. When a brief interruption is safe, quit Proton from the tray, **wait for the tool to confirm the save**, then reopen Proton and connect. The tool never stops or restarts Proton. It backs up the settings and checks the saved mode, enabled flag and active paths. This does not test the VPN connection.
 
 Use **Rescan now** for standalone npm or VS Code updates, if Windows deployment events are unavailable, or to retry a failed scan. For a manual preview and Apply button, use `-Mode Gui -CodexOnly` without `-Watch`.
 
-The scan covers the registered Store app, direct and versioned per-user binaries, runtimes, npm CLI (including NVM targets), VS Code and Insiders extensions, sandbox runners and bundled plugins. It preserves existing rules, including unrelated apps, and does not add global Node, worktrees or other clients. Include mode changes routing for apps outside the enabled list.
+The launcher keeps only the desktop client and native Codex executables (Store, per-user, npm/NVM and VS Code extensions) active. When other app rules need disabling, confirm the list after quitting Proton. This includes manually selected apps: they may lose VPN protection. Disabled entries remain available to reselect. Tools launched by Codex, such as Python, Node and shells, are outside this list. DNS, LAN and IP settings are unchanged.
+
+Preview with `-Mode Scan -CodexOnly -CoreOnly -Json`. Command-line Apply/Auto with both switches disables other app rules without a dialog. Omit `-CoreOnly` to keep existing rules and include Codex helpers.
 
 For the original multi-app window, run `powershell.exe -NoProfile -File .\CodexProtonVpn.ps1 -Mode Gui` without `-CodexOnly`. That window has separate restart and cleanup options.
 

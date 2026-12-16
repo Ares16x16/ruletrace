@@ -13,6 +13,7 @@ $script:running = $true
 $script:pending = $true
 $script:writes = 0
 $DryRun = $false
+$CoreOnly = $false
 function Test-ProtonVpnRunning { return $script:running }
 function Invoke-Refresh {
     param([switch]$PreviewOnly, [switch]$PreserveStale, [switch]$Enable, [switch]$IncludeMode, [string]$ExplicitSettingsPath)
@@ -22,7 +23,7 @@ function Invoke-Refresh {
         if (-not $Enable -or -not $IncludeMode) { throw 'Include mode was not requested' }
         $script:writes++
     }
-    [pscustomobject]@{ SettingsPath = $ExplicitSettingsPath; Added = [int]$script:pending; Activated = 0;
+    [pscustomobject]@{ SettingsPath = $ExplicitSettingsPath; Added = [int]$script:pending; Activated = 0; Disabled = 0;
         IncludeMode = -not $script:pending; SplitTunnelingEnabled = $true; Message = '' }
 }
 $result = Invoke-AutoRefresh -ExplicitSettingsPath 'fixture.json'

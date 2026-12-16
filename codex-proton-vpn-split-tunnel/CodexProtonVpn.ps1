@@ -10,6 +10,7 @@ param(
     [switch]$SetIncludeMode,
     [switch]$IncludeChatGptClassic,
     [switch]$CodexOnly,
+    [switch]$CoreOnly,
     [switch]$Watch,
     [switch]$KeepStale,
     [string]$SettingsPath,
@@ -55,6 +56,14 @@ function Add-UniquePath {
     }
 
     [void]$List.Add($Path)
+}
+
+function Test-CoreClient {
+    param([string]$Path)
+    return $Path -match '\\OpenAI\.Codex_[^\\]+\\app\\(ChatGPT|Codex|resources\\codex)\.exe$' -or
+        $Path -match '\\OpenAI\\Codex\\bin\\([^\\]+\\)?codex\.exe$' -or
+        $Path -match '\\node_modules\\@openai\\codex\\.+\\codex\.exe$' -or
+        $Path -match '\\\.vscode(-insiders)?\\extensions\\openai\.chatgpt-[^\\]+\\bin\\[^\\]+\\codex\.exe$'
 }
 
 function Get-CodexExecutables {
@@ -152,6 +161,10 @@ function Get-CodexExecutables {
                     throw "Incomplete Codex Store scan: $app\$required missing. Proton settings were not changed."
                 }
             }
+        }
+        if ($CoreOnly) {
+            $discovered.Paths = @($discovered.Paths | Where-Object { Test-CoreClient $_ })
+            if (-not $discovered.Paths.Count) { throw 'No supported Codex client found. No rules changed.' }
         }
         return $discovered
     }
@@ -578,6 +591,7 @@ function Merge-CodexApps {
     $result = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     $removedStale = 0
+    $disabled = 0
     $activated = 0
 
     foreach ($item in $ExistingApps) {
@@ -585,6 +599,18 @@ function Merge-CodexApps {
             # Keep existing entries, alternate paths and unknown Proton fields intact.
             if ($item.PSObject.Properties.Name -contains 'AppFilePath' -and $item.AppFilePath) {
                 $key = Normalize-PathString -Path $item.AppFilePath
+                if ($CoreOnly -and -not $desiredByKey.ContainsKey($key) -and $item.IsActive) {
+                    $item.IsActive = $false
+                    $disabled++
+                }
+                if ($CoreOnly -and $desiredByKey.ContainsKey($key) -and
+                    $item.PSObject.Properties.Name -contains 'AlternateAppFilePaths' -and
+                    @($item.AlternateAppFilePaths | Where-Object { $_ -and $_ -notin $DesiredPaths }).Count) {
+                    # Keep the mixed rule for recovery; add a separate, clean client rule.
+                    if ($item.IsActive) { $item.IsActive = $false; $disabled++ }
+                    [void]$result.Add($item)
+                    continue
+                }
                 $seen[$key] = $true
                 if ($desiredByKey.ContainsKey($key) -and $item.IsActive -ne $true) {
                     $item.IsActive = $true
@@ -661,6 +687,7 @@ function Merge-CodexApps {
         Added         = $added
         Activated     = $activated
         RemovedStale  = $removedStale
+        Disabled      = $disabled
         Total         = $result.Count
     }
 }
@@ -841,7 +868,7 @@ function Invoke-Refresh {
 
     $changed = $newText -ne $read.Raw
     if ($CodexOnly) {
-        $changed = $merged.Added -gt 0 -or $merged.Activated -gt 0 -or
+        $changed = $merged.Added -gt 0 -or $merged.Activated -gt 0 -or $merged.Disabled -gt 0 -or
             -not $stateBefore.IncludeMode -or -not $stateBefore.SplitTunnelingEnabled
     }
     $backup = $null
@@ -871,6 +898,7 @@ function Invoke-Refresh {
                 $saved = Read-ProtonSettings -Path $settingsPathResolved
                 $active = @($saved.Apps | Where-Object { $_.IsActive -eq $true } | ForEach-Object { $_.AppFilePath })
                 if (-not (Get-IncludeMode -Settings $saved.Settings) -or
+                    ($CoreOnly -and @($active | Where-Object { $_ -notin $codex.Paths }).Count) -or
                     -not (Get-BooleanSetting -Settings $saved.Settings -Name 'IsSplitTunnelingEnabled') -or
                     @($codex.Paths | Where-Object { $_ -notin $active }).Count) {
                     throw "Proton settings verification failed. Backup: $backup"
@@ -897,6 +925,7 @@ function Invoke-Refresh {
         Added                 = $merged.Added
         Activated             = $merged.Activated
         RemovedStale          = $merged.RemovedStale
+        Disabled              = $merged.Disabled
         TotalIncludedApps     = $merged.Total
         CodexExecutables      = @($codex.Paths)
         OmpExecutables        = @($codex.Paths | Where-Object { Test-OmpPath -Path ([string]$_) })
@@ -911,9 +940,15 @@ function Invoke-Refresh {
 function Invoke-AutoRefresh {
     param([string]$ExplicitSettingsPath)
     $preview = Invoke-Refresh -PreviewOnly -PreserveStale -ExplicitSettingsPath $ExplicitSettingsPath
-    $pending = $preview.Added -gt 0 -or $preview.Activated -gt 0 -or
+    $pending = $preview.Added -gt 0 -or $preview.Activated -gt 0 -or $preview.Disabled -gt 0 -or
         -not $preview.IncludeMode -or -not $preview.SplitTunnelingEnabled
     if ($pending -and -not $DryRun -and -not (Test-ProtonVpnRunning)) {
+        if ($CoreOnly -and $preview.Disabled -gt 0 -and $Mode -eq 'Gui') {
+            $answer = [System.Windows.Forms.MessageBox]::Show(
+                "Disable $($preview.Disabled) other active app rules? Other apps may lose VPN protection. A backup will be saved. Keep only these clients:`r`n$($preview.CodexExecutables -join [Environment]::NewLine)",
+                'Confirm Codex-only routing', 'YesNo', 'Warning', 'Button2')
+            if ($answer -ne 'Yes') { throw 'Cancelled. No settings changed. Use Rescan now to retry.' }
+        }
         $result = Invoke-Refresh -Enable -IncludeMode -PreserveStale -ExplicitSettingsPath $preview.SettingsPath
         $result | Add-Member -NotePropertyName Pending -NotePropertyValue $false
         return $result
@@ -1081,6 +1116,9 @@ function Show-Gui {
         if ($Watch) {
             $subtitle.Text = 'Watching Codex Store updates while this window is open. Minimize to keep watching.'
             $hint.Text = 'Changes apply automatically when Proton is closed. This tool never disconnects you. Close this window to stop watching.'
+            if ($CoreOnly) {
+                $hint.Text = 'Only Codex clients will stay enabled. Quit Proton when safe, then confirm disabling other apps. Reopen Proton and connect after saving.'
+            }
             $apply.Text = 'Rescan now'
         }
     }
@@ -1115,11 +1153,11 @@ function Show-Gui {
             }
             if ($Watch) {
                 if ($scan.Pending) {
-                    $status.Text += "`r`nWaiting for you to quit Proton from the tray when safe. No changes made."
+                    $status.Text += "`r`nWaiting for Proton to close. Rules to disable: $($scan.Disabled). No changes made."
                     $form.Text = 'Codex update pending - waiting for Proton to close'
                 }
                 elseif ($scan.Changed) {
-                    $status.Text = "Verified Include mode. Added: $($scan.Added). Activated: $($scan.Activated).`r`nReopen Proton and connect before using Codex."
+                    $status.Text = "Verified Include mode. Added: $($scan.Added). Activated: $($scan.Activated). Disabled: $($scan.Disabled).`r`nReopen Proton and connect before using Codex."
                     $form.Text = 'Codex rules saved - reconnect Proton'
                 }
                 else { $form.Text = 'Codex rules current - watching for updates' }
@@ -1219,6 +1257,7 @@ function Show-Gui {
 }
 
 function Invoke-SelfTest {
+    $CoreOnly = $false
     $CodexOnly = $false
     if (-not (Test-CodexDeployment -Values @(6, 'OpenAI.Codex_26.1212.2500.0_x64__example')) -or
         -not (Test-CodexDeployment -Values @(1, 'OpenAI.CodexPrimaryRuntime.v26-1214-906-0_26.1214.906.0_x64__example')) -or
@@ -1375,6 +1414,24 @@ function Invoke-SelfTest {
         throw 'Self-test failed: Codex-only Include refresh, backup, or preservation.'
     }
 
+    $CoreOnly = $true
+    if (-not (Test-CoreClient $newCodex) -or (Test-CoreClient $newRunner) -or
+        (Test-CoreClient 'C:\nvm4w\nodejs\node.exe') -or (Test-CoreClient $otherApp)) {
+        throw 'Core client selection failed.'
+    }
+    $saved.Apps[1].IsActive = $true
+    $saved.Apps[0].AlternateAppFilePaths = @('C:\Windows\System32\cmd.exe')
+    $strictFixture = Join-Path $base 'UserSettings.core.json'
+    $saved.Settings.SplitTunnelingInverseAppsList = ConvertTo-Json -InputObject $saved.Apps -Depth 10 -Compress
+    Write-AtomicTextFile -Path $strictFixture -Text ($saved.Settings | ConvertTo-Json -Depth 10)
+    $strict = Invoke-AutoRefresh -ExplicitSettingsPath $strictFixture
+    $clean = Read-ProtonSettings -Path $strictFixture
+    $repeat = Invoke-AutoRefresh -ExplicitSettingsPath $strictFixture
+    if ($strict.Disabled -ne 2 -or $clean.Apps[0].IsActive -or $clean.Apps[1].IsActive -or
+        $clean.Apps[1].Extra -ne 1 -or $repeat.Changed -or $repeat.Pending) {
+        throw 'Core-only cleanup or repeat check failed.'
+    }
+
     [pscustomobject]@{
         Passed       = $true
         Fixture      = $fixture
@@ -1404,9 +1461,13 @@ function Start-ElevatedGui {
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Mode Gui'
     if ($CodexOnly) { $arguments += ' -CodexOnly' }
     if ($Watch) { $arguments += ' -Watch' }
+    if ($CoreOnly) { $arguments += ' -CoreOnly' }
     Start-Process -FilePath $hostPath -ArgumentList $arguments -Verb RunAs | Out-Null
 }
 
+if ($CoreOnly -and (-not $CodexOnly -or ($Mode -eq 'Gui' -and -not $Watch))) {
+    throw 'Use -CoreOnly with -CodexOnly and, for the GUI, -Watch.'
+}
 if ($Watch -and ($Mode -ne 'Gui' -or -not $CodexOnly -or $DryRun -or $RestartProton -or $SettingsPath)) {
     throw 'Watch requires -Mode Gui -CodexOnly without restart, dry-run or settings overrides.'
 }
